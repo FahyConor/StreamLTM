@@ -1,0 +1,18 @@
+# Virtual environment
+.venv/
+
+# Cloned upstream TabPFN repo (external dependency, has its own git history)
+TabPFN/
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Local Claude Code settings
+.claude/
+
+# Datasets (large; some exceed GitHub's file-size limits) — see PROJECT_STATUS.md
+Data/
+
+# Research PDFs
+*.pdf
