@@ -5,6 +5,11 @@ _Last updated: 2026-06-17_
 A handoff/status doc so we can pick up exactly where we left off. Read this
 first next session.
 
+**Repo:** https://github.com/FahyConor/StreamLTM.git — `main` is the baseline;
+`timeWeighted` adds recency-weighted context selection (§5). `.venv/`, the
+cloned `TabPFN/`, and `Data/` are gitignored (datasets are local only; some
+exceed GitHub's file-size limit).
+
 ---
 
 ## 1. Goal
@@ -253,16 +258,42 @@ Key design choices (see module docstrings):
   random-sampling `get_context` and skips the cluster fold-in in `update`, so it
   is a clean A/B baseline (verified identical to pre-ACSC behaviour).
 
-### `build_context(clusters, context_size)` — the sampling policy
+### `build_context(clusters, context_size, current_batch_idx)` — the sampling policy
 Standalone, numpy-only (`context_selection.py`). Params: `MIN_CLUSTER_SIZE = 3`,
-`TOKEN_SIZE = 2`. Steps: (1) drop clusters smaller than MIN_CLUSTER_SIZE; (2)
-split into pure (`purity == 1.0`) vs impure; (3) token-sample `TOKEN_SIZE` from
-each pure cluster; (4) proportionally sample impure clusters by impurity mass
-`size*(1-purity)`; (5) top up any shortfall from the largest impure clusters
-(de-duplicated); (6) fallback — if still short, take every point from every
-meaningful cluster; then **trim to exactly `context_size`** (returns fewer only
-when that many points don't exist yet — the early-stream case). Returns
-`(X_context, y_context)` ready for `tabpfn.fit`.
+`TOKEN_SIZE` (now 5), plus the recency params below. Steps: (1) drop clusters
+smaller than MIN_CLUSTER_SIZE; (2) split into pure (`purity == 1.0`) vs impure;
+(3) token-sample `TOKEN_SIZE` from each pure cluster; (4) proportionally sample
+impure clusters by **recency-weighted** impurity mass `size*(1-purity)*recency`
+(see below); (5) top up any shortfall from the largest impure clusters by
+**recency-weighted size** (de-duplicated); (6) fallback — if still short, take
+every point from every meaningful cluster; then **trim to exactly
+`context_size`** (returns fewer only when that many points don't exist yet — the
+early-stream case). Returns `(X_context, y_context)` ready for `tabpfn.fit`.
+
+### Recency weighting (added 2026-06-17, `timeWeighted` branch)
+The impure-cluster sampling (step 4) and shortfall top-up (step 5) now
+down-weight clusters that haven't absorbed new points recently, so drifting
+streams favour fresh structure while dormant clusters survive for recurring
+concepts. Pure clusters and steps 1/2/3/6 are unchanged.
+- **Params** (`context_selection.py`, marked `# TODO: ACSC - tune RECENCY_DECAY`):
+  `RECENCY_DECAY = 0.95` (per-batch decay in `[0,1]`), `MIN_RECENCY_WEIGHT = 0.1`
+  (floor so old clusters never reach zero weight → recurring concepts can
+  reactivate).
+- **Mechanism:** `age = current_batch_idx - cluster.last_updated_batch`;
+  `recency_factor = max(RECENCY_DECAY ** age, MIN_RECENCY_WEIGHT)`; step-4
+  weight = `size*(1-purity)*recency_factor`; step-5 sort key = `size*recency_factor`.
+- **New cluster attribute** `Cluster.last_updated_batch` — set on creation and on
+  every `addMC` (from the micro-cluster's `lastEdit`). `_ClusterView` exposes it
+  to `build_context`.
+- **Batch-index threading:** `current_batch_idx` flows
+  loop `b` → `predict` → `get_context` → `ClusterStructure.select_context`
+  (defaults to internal clock `T`) → `build_context`. Scale is consistent:
+  `T == b` after batch `b`'s update and micro-clusters record `lastEdit == T`,
+  so a cluster touched one batch ago has `age == 1` (no off-by-one).
+- **Verified (2026-06-17):** `test_context_selection.py` extended — recent
+  cluster captures 55/60 context points vs 5 for a same-size/purity stale one;
+  the floor keeps a very-stale single cluster usable. All context-selection +
+  cluster-structure tests pass.
 
 ### Cluster-quality metrics (added 2026-06-08)
 For validating the clustering (labels used for **evaluation only**):
@@ -325,7 +356,9 @@ tune it with the purity report above.
       against the 0.788 NOAA baseline — short slices are not enough.
 - [ ] **Tune `eps` / `max_age`** per dataset using the purity report (NOAA wants
       ~0.8; high-dim sets like Meter/Rialto need their own sweep). NOTE config is
-      currently on `Data/Elec.csv`, `BATCH_SIZE=10`, `eps=0.8`, `max_age=25`.
+      currently on `Data/Meter.csv`, `USE_ACSC=True`, `BATCH_SIZE=10`,
+      `MAX_STREAM=500`, `eps=0.55`, `max_age=100`, `TOKEN_SIZE=5`,
+      `RECENCY_DECAY=0.95`.
 - [ ] **`PRINT_EVERY` throttle** so per-batch logging isn't overwhelming on
       long streams (still accumulate + print totals).
 - [ ] **Remove the `n = 2000` debug cap** (or wire it to `MAX_STREAM`) so
@@ -336,7 +369,9 @@ tune it with the purity report above.
 - [ ] (Optional) eps-sweep helper that auto-prints the purity table over a range.
 - [ ] (Optional) Re-introduce location-awareness: pre-filter clusters by
       proximity to `X_batch` before `build_context` (currently purity-only).
-- [ ] (Optional) Recency/drift-aware weighting in selection.
+- [x] **Recency/drift-aware weighting in selection** — done on the
+      `timeWeighted` branch (see §5 "Recency weighting"). Impure sampling +
+      shortfall top-up now decay with cluster age, with a floor.
 - [ ] (Optional) Phase-2 ant pick/drop refinement, if phase-1 beats baseline.
 
 ---
@@ -349,5 +384,7 @@ tune it with the purity report above.
 - Purity weighting means **labels now drive selection** (not formation). Is that
   the intended ACSC behaviour, or should selection stay unsupervised?
 - Concept drift handling: `update()` ages micro-clusters out via `max_age`
-  (currently 25 batches). Should old points also be down-weighted rather than
-  hard-dropped?
+  (currently 100 batches). Old points are now **also soft down-weighted** in
+  selection via recency weighting (§5) rather than only hard-dropped — open:
+  tune `RECENCY_DECAY`/`MIN_RECENCY_WEIGHT` per dataset, and decide whether the
+  hard `max_age` drop is still needed once soft decay is in place.
