@@ -15,6 +15,8 @@ assumed to expose:
     cluster.sample(n)       ->    — returns up to n points as (X, y) arrays from
                                     the buffer WITHOUT replacement; fewer than n
                                     available -> returns all available.
+    cluster.last_updated_batch int — batch index at which a point was most
+                                    recently absorbed (used for recency weighting).
 
 Public entry point: ``build_context(clusters, context_size)``.
 """
@@ -24,6 +26,8 @@ import numpy as np
 # --- Parameters -------------------------------------------------------------
 MIN_CLUSTER_SIZE = 3   # clusters smaller than this are ignored entirely
 TOKEN_SIZE = 2         # number of points sampled from pure clusters
+RECENCY_DECAY = 0.95   # decay factor per batch, between 0 and 1   # TODO: ACSC - tune RECENCY_DECAY
+MIN_RECENCY_WEIGHT = 0.1   # floor so old clusters never reach zero weight   # TODO: ACSC - tune RECENCY_DECAY
 
 
 # --- Helpers ----------------------------------------------------------------
@@ -59,8 +63,12 @@ def _to_point_list(sampled):
 
 
 # --- Main entry point -------------------------------------------------------
-def build_context(clusters, context_size):
+def build_context(clusters, context_size, current_batch_idx):
     """Build a TabPFN context set by sampling from a list of clusters.
+
+    ``current_batch_idx`` is the index of the batch currently being processed;
+    it is used only to recency-weight the impure-cluster sampling (Step 4) and
+    the shortfall top-up (Step 5). Pure clusters are NOT recency weighted.
 
     Returns
     -------
@@ -112,7 +120,14 @@ def build_context(clusters, context_size):
     # weight = size * (1 - purity)  -> bigger and/or less pure gets more points.
     impure_budget = context_size - len(pure_points)
     if impure and impure_budget > 0:
-        weights = [c.size * (1.0 - c.purity) for c in impure]
+        # Recency weighting: down-weights clusters that haven't received new
+        # points recently, with a floor to avoid fully discarding dormant
+        # clusters (preserves potential for recurring concept reactivation)
+        weights = []
+        for c in impure:
+            age = current_batch_idx - c.last_updated_batch
+            recency_factor = max(RECENCY_DECAY ** age, MIN_RECENCY_WEIGHT)
+            weights.append(c.size * (1.0 - c.purity) * recency_factor)
         total_weight = sum(weights)
         if total_weight > 0:                          # guard divide-by-zero
             for c, w in zip(impure, weights):
@@ -129,7 +144,16 @@ def build_context(clusters, context_size):
     total = len(pure_points) + len(impure_points)
     if total < context_size and impure:
         shortfall = context_size - total
-        for c in sorted(impure, key=lambda cl: cl.size, reverse=True):
+
+        # Recency weighting: down-weights clusters that haven't received new
+        # points recently, with a floor to avoid fully discarding dormant
+        # clusters (preserves potential for recurring concept reactivation)
+        def recency_weighted_size(c):
+            age = current_batch_idx - c.last_updated_batch
+            recency_factor = max(RECENCY_DECAY ** age, MIN_RECENCY_WEIGHT)
+            return c.size * recency_factor
+
+        for c in sorted(impure, key=recency_weighted_size, reverse=True):
             if shortfall <= 0:
                 break
             # Pull the whole available buffer; _collect skips already-seen points.

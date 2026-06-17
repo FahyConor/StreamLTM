@@ -111,10 +111,13 @@ class _ClusterView:
     stays unsupervised, but the sampling policy is purity-aware.
     """
 
-    def __init__(self, members, X_all, y_all, rng):
+    def __init__(self, members, X_all, y_all, rng, last_updated_batch=0):
         # Materialise (x, y) tuples for this cluster's members.
         self.buffer = [(X_all[i], y_all[i]) for i in members]
         self.size = len(self.buffer)
+        # Batch index of this cluster's most recent absorption — passed through
+        # to build_context for recency weighting (see context_selection).
+        self.last_updated_batch = last_updated_batch
         self._rng = rng
         self._n_features = X_all.shape[1] if X_all.ndim == 2 and X_all.size else 0
 
@@ -284,7 +287,7 @@ class ClusterStructure:
         self._find_dense_areas(micro_clusters)
         self._age_out()
 
-    def select_context(self, X_batch, n, X_all, y_all):
+    def select_context(self, X_batch, n, X_all, y_all, current_batch_idx=None):
         """Build the TabPFN context set ``(X_context, y_context)``.
 
         Delegates the actual point-picking to ``context_selection.build_context``
@@ -302,6 +305,11 @@ class ClusterStructure:
             pre-filter clusters by proximity before delegating.
         n : int
             Target context size.
+        current_batch_idx : int | None
+            Index of the batch being processed, used by ``build_context`` to
+            recency-weight impure-cluster sampling. Defaults to the internal
+            clock ``T`` (the scale on which clusters record
+            ``last_updated_batch``), so ages are correct when omitted.
         X_all, y_all : array-like
             The full point / label buffers, addressable by GLOBAL index (i.e.
             the classifier's ``_X_seen`` / ``_y_seen``). Cluster members are
@@ -317,12 +325,19 @@ class ClusterStructure:
         X_all = np.asarray(X_all, dtype=float)
         y_all = np.asarray(y_all)
 
+        # The current batch index defaults to the logical clock T (the number of
+        # update() calls so far), which is exactly the scale on which clusters
+        # record last_updated_batch — so ages come out correct either way.
+        if current_batch_idx is None:
+            current_batch_idx = self.T
+
         # Wrap each live cluster so it exposes the (size, purity, buffer,
-        # sample) interface build_context needs. build_context applies its own
-        # MIN_CLUSTER_SIZE filter, so we pass them all.
-        views = [_ClusterView(cluster.getMembers(), X_all, y_all, self._rng)
+        # sample, last_updated_batch) interface build_context needs.
+        # build_context applies its own MIN_CLUSTER_SIZE filter, so we pass them all.
+        views = [_ClusterView(cluster.getMembers(), X_all, y_all, self._rng,
+                              cluster.last_updated_batch)
                  for cluster in self.clusters]
-        return build_context(views, n)
+        return build_context(views, n, current_batch_idx)
 
     # -- introspection (handy for tests / debugging) -----------------------
     def n_clusters(self):

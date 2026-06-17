@@ -66,7 +66,7 @@ SYNTH_DRIFT_SPEED = 0.05     # Drift speed; meaning depends on the generator:
                             # None uses River defaults (Hyperplane 0.0=stationary).
 SYNTH_SEED = 42             # random seed for reproducibility
 
-CSV_PATH = "Data/Rialto.csv"      # path to the input CSV (final column = label)
+CSV_PATH = "Data/Elec.csv"      # path to the input CSV (final column = label)
 CSV_HAS_HEADER = True       # set False if the CSV has no header row
 N_TRAIN = 1000               # rows used as the initial (offline) training set
 N_CONTEXT = 1000       # number of points handed to TabPFN as context
@@ -80,13 +80,13 @@ LOG_EVERY = 10             # record/print a row every N batches (1 = every batch
                             # Use larger values (e.g. 25, 50) on long streams to
                             # keep the CSV/log manageable. The final batch is
                             # always recorded regardless.
-MAX_STREAM = 1000           # cap stream length for quick tests (None = full stream)
+MAX_STREAM = 2000           # cap stream length for quick tests (None = full stream)
 
 # --- ACSC context-selection settings ---------------------------------------
 # When USE_ACSC is True, get_context picks context points from the clusters
 # nearest the incoming batch (adaptive, location-aware). When False, the
 # original random-sampling baseline is used. See ACSC.ClusterStructure.
-USE_ACSC = True
+USE_ACSC = False
 # Baseline context policy when USE_ACSC is False (ignored when ACSC is on):
 #   'random'  — uniform sample of N_CONTEXT points from the WHOLE history (no
 #               forgetting; the original baseline).calc
@@ -95,7 +95,7 @@ USE_ACSC = True
 BASELINE_MODE = 'recency' #recency or random
 ACSC_EPS = 0.8       # join threshold on the sqrt-d normalised [0,1] similarity
 ACSC_N_MEETINGS = 16        # micro-clusters sampled per cluster-similarity check
-ACSC_MAX_AGE = 10         # age-out horizon in batches (drift / bounded memory)
+ACSC_MAX_AGE = 100        # age-out horizon in batches (drift / bounded memory)
 
 # Metric keys tracked throughout (order = plot order).
 METRIC_NAMES = ["accuracy", "kappa", "precision", "recall", "f1"]
@@ -219,7 +219,8 @@ class StreamClassifier:
             
 
     # -- context selection -------------------------------------------------
-    def get_context(self, X_batch: np.ndarray | None = None
+    def get_context(self, X_batch: np.ndarray | None = None,
+                    current_batch_idx: int | None = None
                     ) -> tuple[np.ndarray, np.ndarray]:
         """Return one (X_context, y_context) for the whole incoming batch.
 
@@ -243,7 +244,7 @@ class StreamClassifier:
         # / top-up / fallback / trim) and returns (X, y) directly. We pass the
         # full buffers so cluster members (global indices) resolve to points.
         X_ctx, y_ctx = self._cluster.select_context(
-            X_batch, size, self._X_seen, self._y_seen)
+            X_batch, size, self._X_seen, self._y_seen, current_batch_idx)
 
         # Nothing selectable yet (no clusters) -> fall back to the baseline draw.
         if len(y_ctx) == 0:
@@ -289,18 +290,21 @@ class StreamClassifier:
         return self._cluster.print_purity_report(self._y_seen, top=top)
 
     # -- prediction --------------------------------------------------------
-    def predict(self, X_batch: np.ndarray) -> np.ndarray:
+    def predict(self, X_batch: np.ndarray,
+                current_batch_idx: int | None = None) -> np.ndarray:
         """Predict labels for a whole batch using one TabPFN fit/forward pass.
 
         Builds a single context for the batch, fits TabPFN once, and predicts
         all points in one call. Returns a 1-D array of predictions.
+        ``current_batch_idx`` is forwarded to context selection for recency
+        weighting (ignored by the baseline).
         """
         X_batch = np.asarray(X_batch, dtype=float)
         if X_batch.ndim == 1:
             X_batch = X_batch.reshape(1, -1)
 
         # One context for the entire batch (the cluster state before this batch).
-        X_ctx, y_ctx = self.get_context(X_batch)
+        X_ctx, y_ctx = self.get_context(X_batch, current_batch_idx)
 
         # TabPFN (like any classifier) needs at least two classes to fit. If
         # the context is single-class, that class is the only possible answer.
@@ -680,7 +684,9 @@ def run_prequential(clf: StreamClassifier, X_stream, y_stream, window_size: int,
         y_batch = y_stream[start:end]
 
         # --- TEST: one context, one fit, one forward pass for the batch ---
-        y_hat = clf.predict(X_batch)
+        # Pass the current batch index so ACSC can recency-weight cluster
+        # selection (clusters record last_updated_batch on the same T scale).
+        y_hat = clf.predict(X_batch, current_batch_idx=b)
 
         # Append the batch's results as a block to the running records. These
         # run EVERY batch (cumulative/window metrics depend on the full history),

@@ -36,6 +36,10 @@ class Cluster:
         # The micro-clusters that make up this cluster. Seeded with the
         # micro-cluster that caused the cluster to be created.
         self.microclusters = [mc]
+        # Batch index at which a point was most recently absorbed into this
+        # cluster (the seed micro-cluster's edit time). Used by context
+        # selection for recency weighting.
+        self.last_updated_batch = mc.lastEdit
         # Similarity threshold this cluster was created under (kept for
         # reference / possible per-cluster tuning; ACSC owns the global eps).
         self.eps = epsilon
@@ -44,6 +48,9 @@ class Cluster:
     def addMC(self, mc):
         """Attach a micro-cluster to this cluster."""
         self.microclusters.append(mc)
+        # Record the batch at which this point was absorbed (micro-clusters are
+        # added in non-decreasing time order, so this is the most recent touch).
+        self.last_updated_batch = mc.lastEdit
 
     def removeMC(self, mc):
         """Detach a micro-cluster from this cluster."""
