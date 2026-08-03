@@ -18,8 +18,9 @@ Pipeline
    record; metrics are tracked both cumulatively and over a sliding window
    (measured in points) and finally plotted over batches.
 
-The cluster-structure logic (ACSC) is left as clearly marked stubs. Search the
-file for ``# TODO: ACSC`` to find every plug-in point.
+Context selection is pluggable (see CONTEXT_STRATEGY / make_context_manager):
+ACSC, FIFO, RANDOM, LTM, BCM all implement the ContextManager interface
+(context_manager.py) and can be swapped without touching the rest of the file.
 
 Dependencies: numpy, pandas, scikit-learn (metrics only), matplotlib, tabpfn.
 River is an optional dependency, required only when ``DATA_SOURCE = 'synthetic'``
@@ -29,6 +30,7 @@ River is an optional dependency, required only when ``DATA_SOURCE = 'synthetic'`
 from __future__ import annotations
 
 import os
+import time
 import warnings
 from collections import deque
 
@@ -42,11 +44,13 @@ from sklearn.metrics import (
     precision_recall_fscore_support,
 )
 
+from context_manager import ContextManager
+
 # ---------------------------------------------------------------------------
 # Configuration — everything you are likely to tweak lives here.
 # ---------------------------------------------------------------------------
 # Data source selection
-DATA_SOURCE = 'csv'  # 'csv' or 'synthetic'
+DATA_SOURCE = 'synthetic'  # 'csv' or 'synthetic'
 
 # Synthetic stream parameters (used when DATA_SOURCE = 'synthetic')
 SYNTH_STREAM = 'RandomRBF'        # 'SEA', 'STAGGER', 'Hyperplane', 'RandomRBF', 'Recurring'
@@ -70,9 +74,20 @@ CSV_PATH = "Data/Rialto.csv"      # path to the input CSV (final column = label)
 CSV_HAS_HEADER = True       # set False if the CSV has no header row
 N_TRAIN = 1000               # rows used as the initial (offline) training set
 N_CONTEXT = 1000       # number of points handed to TabPFN as context
-BATCH_SIZE = 10           # stream points predicted together per TabPFN call
+BATCH_SIZE = 100           # stream points predicted together per TabPFN call.
+                            # Each TabPFN call pays a ~1.4s fixed cost almost
+                            # independent of batch size (context re-fit +
+                            # ensembling + kernel-launch overhead dominate) —
+                            # measured per-point cost: 153.8ms @10, 29.5ms @50,
+                            # 15.8ms @100, 7.0ms @200. Bigger batches trade
+                            # prediction staleness for much better throughput.
 WINDOW_SIZE = 200           # sliding-window size for windowed metrics (in points)
 DEVICE = "cuda"             # "cuda" or "cpu"; auto-falls back to cpu if needed
+N_ESTIMATORS = 4            # TabPFN ensemble size (default 8). Each member is a
+                            # full extra forward pass, so this scales runtime
+                            # roughly with count; lower = faster, less ensembling
+                            # robustness. Measured fit+predict @ context=1000,
+                            # batch=10: 1.43s @8, 1.08s @4, 0.89s @2, 0.80s @1.
 RANDOM_STATE = 42           # reproducibility for the context-sampling stub
 PLOT_PATH = "stream_metrics.png"  # where the metrics figure is saved
 RESULTS_CSV = "stream_results.csv"  # per-batch metrics written here after each run
@@ -82,20 +97,29 @@ LOG_EVERY = 10             # record/print a row every N batches (1 = every batch
                             # always recorded regardless.
 MAX_STREAM = 1000           # cap stream length for quick tests (None = full stream)
 
-# --- ACSC context-selection settings ---------------------------------------
-# When USE_ACSC is True, get_context picks context points from the clusters
-# nearest the incoming batch (adaptive, location-aware). When False, the
-# original random-sampling baseline is used. See ACSC.ClusterStructure.
-USE_ACSC = True
-# Baseline context policy when USE_ACSC is False (ignored when ACSC is on):
-#   'random'  — uniform sample of N_CONTEXT points from the WHOLE history (no
-#               forgetting; the original baseline).calc
-#   'recency' — the most recent N_CONTEXT points (a sliding window; drift-aware).
-# Also used as the fallback when ACSC has no selectable clusters yet.
-BASELINE_MODE = 'recency' #recency or random
-ACSC_EPS = 0.8       # join threshold on the sqrt-d normalised [0,1] similarity
-ACSC_N_MEETINGS = 16        # micro-clusters sampled per cluster-similarity check
+# --- Context-selection strategy ---------------------------------------------
+# Which pluggable context-management algorithm hands TabPFN its context.
+# Must be set explicitly to one of the strings below -- there is no silent
+# default fallback, so an unknown/unset value fails loudly at startup
+# (make_context_manager) rather than quietly running the wrong experiment.
+#   'FIFO'   -- most recent N_CONTEXT points (sliding window, drift-aware)
+#   'RANDOM' -- uniform sample of N_CONTEXT points over all history
+#   'ACSC'   -- adaptive cluster-based, purity-weighted selection
+#   'LTM'    -- dual-memory FIFO: short-term recency + class-balanced long-term
+#   'BCM'    -- STUB, not yet implemented (raises NotImplementedError)
+# Each strategy lives in its own file (FIFO.py, RandomBaseline.py, ACSC.py,
+# LTM.py, BCM.py) implementing the ContextManager interface (context_manager.py).
+CONTEXT_STRATEGY = 'FIFO'
+
+# --- ACSC-specific settings (only used when CONTEXT_STRATEGY == 'ACSC') -----
+ACSC_EPS = 0.9      # join threshold on the sqrt-d normalised [0,1] similarity
+ACSC_N_MEETINGS = 5        # micro-clusters sampled per cluster-similarity check
 ACSC_MAX_AGE = 10         # age-out horizon in batches (drift / bounded memory)
+
+# --- LTM-specific settings (only used when CONTEXT_STRATEGY == 'LTM') -------
+LTM_SHORT_RATIO = 0.75      # fraction of N_CONTEXT allocated to short-term memory S
+                            # (rest goes to class-balanced long-term memory L);
+                            # paper's grid was {0.65, 0.75, 0.85} -- we use the middle.
 
 # Metric keys tracked throughout (order = plot order).
 METRIC_NAMES = ["accuracy", "kappa", "precision", "recall", "f1"]
@@ -135,7 +159,43 @@ def make_tabpfn():
     except ImportError:
         device = "cpu"
 
-    return TabPFNClassifier(device=device)
+    return TabPFNClassifier(device=device, n_estimators=N_ESTIMATORS)
+
+
+# ---------------------------------------------------------------------------
+# Context-management strategy factory — the plug-in point for ACSC / FIFO /
+# RANDOM / LTM / BCM. Every StreamClassifier run selects exactly one; there is
+# no silent default, so an unknown/unset CONTEXT_STRATEGY raises here rather
+# than quietly running the wrong experiment.
+# ---------------------------------------------------------------------------
+def make_context_manager(strategy: str) -> ContextManager:
+    """Instantiate the configured context-management strategy by name."""
+    if strategy == 'FIFO':
+        from FIFO import FIFO
+        return FIFO(random_state=RANDOM_STATE)
+
+    if strategy == 'RANDOM':
+        from RandomBaseline import RandomBaseline
+        return RandomBaseline(random_state=RANDOM_STATE)
+
+    if strategy == 'ACSC':
+        from ACSC import ClusterStructure
+        return ClusterStructure(eps=ACSC_EPS, n_meetings=ACSC_N_MEETINGS,
+                                max_age=ACSC_MAX_AGE, random_state=RANDOM_STATE)
+
+    if strategy == 'LTM':
+        from LTM import LTM
+        return LTM(total_size=N_CONTEXT, short_ratio=LTM_SHORT_RATIO,
+                  random_state=RANDOM_STATE)
+
+    if strategy == 'BCM':
+        from BCM import BCM
+        return BCM(random_state=RANDOM_STATE)
+
+    raise ValueError(
+        f"Unknown CONTEXT_STRATEGY {strategy!r}; expected one of "
+        "'ACSC', 'FIFO', 'RANDOM', 'LTM', 'BCM'."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -144,149 +204,114 @@ def make_tabpfn():
 class StreamClassifier:
     """Online classifier that selects a context set and defers to TabPFN.
 
-    The "internal cluster structure" referenced by the ACSC plug-in points is,
-    for now, just a flat buffer of everything seen so far. ``get_context`` draws
-    a random sample from it. Replace the marked stubs with the real ACSC logic.
+    Context selection is fully delegated to a pluggable ``ContextManager``
+    (ACSC / FIFO / RANDOM / LTM / BCM — see context_manager.py and
+    make_context_manager()). StreamClassifier owns the flat (X, y) buffer of
+    everything seen so far and hands it to the active strategy on every call;
+    it has no built-in context policy or fallback of its own.
     """
 
     def __init__(self, n_context: int, random_state: int | None = None,
-                 cluster_structure=None, baseline_mode: str = 'random'):
+                 context_manager: ContextManager = None):
+        if context_manager is None:
+            raise ValueError(
+                "StreamClassifier requires an explicit context_manager "
+                "(no default context-selection strategy) -- pass one built "
+                "via make_context_manager(CONTEXT_STRATEGY).")
         self.n_context = n_context
         self._rng = np.random.default_rng(random_state)
 
-        # Baseline context policy used when no cluster structure is active (and
-        # as the ACSC cold-start fallback). 'random' = uniform over all history,
-        # 'recency' = the most recent n_context points.
-        if baseline_mode not in ('random', 'recency'):
-            raise ValueError(
-                f"baseline_mode must be 'random' or 'recency', got {baseline_mode!r}.")
-        self._baseline_mode = baseline_mode
-
         # Flat buffer of all labelled points seen so far. This is the backing
-        # store: the cluster structure stores GLOBAL INDICES into this buffer,
-        # so context selection maps indices straight back to (X, y) here. The
-        # buffer and the cluster structure are appended to in the same order,
-        # which keeps those indices aligned.
+        # store: strategies with their own indexed state (e.g. ACSC's cluster
+        # structure) store GLOBAL INDICES into this buffer, so context
+        # selection maps indices straight back to (X, y) here. The buffer and
+        # any such state are appended to in the same order, keeping indices
+        # aligned.
         self._X_seen: np.ndarray | None = None
         self._y_seen: np.ndarray | None = None
 
-        # ACSC cluster structure (or None to use the random-sampling baseline).
-        self._cluster = cluster_structure
+        # The active pluggable context-selection strategy.
+        self._context_manager = context_manager
 
         # TabPFN is instantiated once and re-fit on each context. TabPFN's
         # "fit" is cheap (it just memorises the context), so reusing the
         # loaded model avoids repeatedly re-initialising weights on the GPU.
         self._clf = make_tabpfn()
 
+        # Per-batch timing splits (seconds), refreshed by predict()/update().
+        self.last_context_s = 0.0
+        self.last_predict_s = 0.0
+        self.last_update_s = 0.0
+
     # -- training ----------------------------------------------------------
     def train(self, X: np.ndarray, y: np.ndarray) -> None:
         """Initialise from the offline training set.
 
-        Stores the initial labelled data and bootstraps the cluster structure.
+        Stores the initial labelled data and bootstraps the active strategy.
         """
         self._X_seen = np.asarray(X, dtype=float)
         self._y_seen = np.asarray(y)
-
-        # ACSC — bootstrap the cluster structure from the training data
-        # (fits the frozen scaler and builds the initial clusters).
-        if self._cluster is not None:
-            self._cluster.init(self._X_seen, self._y_seen)
+        self._context_manager.init(self._X_seen, self._y_seen)
 
     # -- online update -----------------------------------------------------
     def update(self, X_batch: np.ndarray, y_batch) -> None:
         """Incorporate a newly revealed batch of (points, true-labels).
 
-        The buffer maintenance below is shared: BOTH the random baseline and
-        ACSC rely on ``_X_seen``/``_y_seen`` (the baseline samples from it
-        directly; ACSC stores global indices into it). The only ACSC-specific
-        step is folding the batch into the cluster structure.
+        The buffer maintenance below is shared by every strategy (some read
+        it directly, others via their own indexed state); folding the batch
+        into the active strategy is delegated after that.
         """
+        t0 = time.perf_counter()
+
         X_batch = np.asarray(X_batch, dtype=float)
         if X_batch.ndim == 1:
             X_batch = X_batch.reshape(1, -1)
         y_batch = np.atleast_1d(np.asarray(y_batch))
 
-        # --- original baseline behaviour (also needed by ACSC) ---
         self._X_seen = np.vstack([self._X_seen, X_batch])
         self._y_seen = np.concatenate([self._y_seen, y_batch])
 
-        # --- ACSC only (self._cluster is None when USE_ACSC=False) ---
-        # Fold the new batch into the cluster structure (assign to clusters and
-        # age out stale micro-clusters). MUST append in the same order as the
-        # buffer above so global indices stay aligned.
-        if self._cluster is not None:
-            self._cluster.update(X_batch, y_batch)
-            
+        # MUST append in the same order as the buffer above so any global
+        # indices a strategy keeps (e.g. ACSC's cluster members) stay aligned.
+        self._context_manager.update(X_batch, y_batch)
+
+        self.last_update_s = time.perf_counter() - t0
 
     # -- context selection -------------------------------------------------
     def get_context(self, X_batch: np.ndarray | None = None
                     ) -> tuple[np.ndarray, np.ndarray]:
         """Return one (X_context, y_context) for the whole incoming batch.
 
-        With ACSC enabled, the cluster structure builds the context (purity-
-        weighted sampling — see ``context_selection.build_context``); otherwise
-        a random sample is drawn (the baseline). Either way the cluster state
-        used is the one from *before* this batch was revealed. Output arrays are
-        ready to hand straight to TabPFN.
+        Fully delegated to the active strategy, using the buffer state from
+        *before* this batch was revealed. Output arrays are ready to hand
+        straight to TabPFN.
         """
         n_seen = len(self._y_seen)
         size = min(self.n_context, n_seen)
-
-        # --- BASELINE (USE_ACSC=False, or no batch given) --------------------
-        # Baseline context policy (random or recency), preserved as the control
-        # to compare ACSC against. Early-returns so no ACSC logic runs.
-        if self._cluster is None or X_batch is None:
-            return self._baseline_context(size, n_seen)
-
-        # --- ACSC: cluster-based, purity-weighted selection ------------------
-        # ACSC owns the whole context construction (filter / token / proportional
-        # / top-up / fallback / trim) and returns (X, y) directly. We pass the
-        # full buffers so cluster members (global indices) resolve to points.
-        X_ctx, y_ctx = self._cluster.select_context(
+        return self._context_manager.select_context(
             X_batch, size, self._X_seen, self._y_seen)
 
-        # Nothing selectable yet (no clusters) -> fall back to the baseline draw.
-        if len(y_ctx) == 0:
-            return self._baseline_context(size, n_seen)
-
-        return X_ctx, y_ctx
-
-    def _baseline_context(self, size: int, n_seen: int
-                          ) -> tuple[np.ndarray, np.ndarray]:
-        """Pick a context from the raw buffer per the configured baseline mode.
-
-        'random'  — uniform sample of ``size`` points without replacement over
-                    the whole history (no recency bias, no forgetting).
-        'recency' — the most recent ``size`` points (a sliding window). The
-                    current batch is not in the buffer yet at predict time, so
-                    this stays leakage-free.
-        """
-        if self._baseline_mode == 'recency':
-            idx = np.arange(n_seen - size, n_seen)
-        else:  # 'random'
-            idx = self._rng.choice(n_seen, size=size, replace=False)
-        return self._X_seen[idx], self._y_seen[idx]
-
-    # -- cluster diagnostics ----------------------------------------------
+    # -- cluster diagnostics (ACSC-specific; None for other strategies) ----
     def cluster_purity(self):
-        """Cluster-purity report for the current ACSC state (or None).
+        """Cluster-purity report for the active strategy, or None.
 
-        Convenience wrapper that feeds the full label buffer (``_y_seen``) to
-        ``ClusterStructure.cluster_purity`` so the global member indices resolve
-        correctly. Returns ``None`` when ACSC is disabled. Call it right after
-        ``train`` to validate the training-phase clustering, or at any point in
-        the stream.
+        Only meaningful for ACSC (a cluster-based strategy); every other
+        strategy has no notion of clusters, so this returns None for them.
+        Call it right after ``train`` to validate the training-phase
+        clustering, or at any point in the stream.
         """
-        if self._cluster is None:
+        from ACSC import ClusterStructure
+        if not isinstance(self._context_manager, ClusterStructure):
             return None
-        return self._cluster.cluster_purity(self._y_seen)
+        return self._context_manager.cluster_purity(self._y_seen)
 
     def print_cluster_purity(self, top=None):
-        """Print the cluster-purity report (no-op message if ACSC is off)."""
-        if self._cluster is None:
-            print("[info] ACSC disabled — no clusters to report.")
+        """Print the cluster-purity report (no-op message for non-ACSC strategies)."""
+        from ACSC import ClusterStructure
+        if not isinstance(self._context_manager, ClusterStructure):
+            print("[info] Active context strategy has no cluster diagnostics.")
             return None
-        return self._cluster.print_purity_report(self._y_seen, top=top)
+        return self._context_manager.print_purity_report(self._y_seen, top=top)
 
     # -- prediction --------------------------------------------------------
     def predict(self, X_batch: np.ndarray) -> np.ndarray:
@@ -300,7 +325,10 @@ class StreamClassifier:
             X_batch = X_batch.reshape(1, -1)
 
         # One context for the entire batch (the cluster state before this batch).
+        t0 = time.perf_counter()
         X_ctx, y_ctx = self.get_context(X_batch)
+        t1 = time.perf_counter()
+        self.last_context_s = t1 - t0
 
         # TabPFN (like any classifier) needs at least two classes to fit. If
         # the context is single-class, that class is the only possible answer.
@@ -311,21 +339,23 @@ class StreamClassifier:
             # Standard TabPFN usage: fit once on the context, predict the batch.
             self._clf.fit(X_ctx, y_ctx)
             y_hat = self._clf.predict(X_batch)
+        self.last_predict_s = time.perf_counter() - t1
         return y_hat
 
     # -- cluster counts ----------------------------------------------------
     def cluster_counts(self):
-        """Return (n_clusters, n_clusters_ge_min) or None if ACSC is disabled.
+        """Return (n_clusters, n_clusters_ge_min), or None for non-ACSC strategies.
 
         ``n_clusters_ge_min`` is how many clusters are at least MIN_CLUSTER_SIZE
         — i.e. the ones context selection actually considers (build_context
         filters the rest out).
         """
-        if self._cluster is None:
+        from ACSC import ClusterStructure
+        if not isinstance(self._context_manager, ClusterStructure):
             return None
         from context_selection import MIN_CLUSTER_SIZE
-        return (self._cluster.n_clusters(),
-                self._cluster.n_clusters_ge(MIN_CLUSTER_SIZE))
+        return (self._context_manager.n_clusters(),
+                self._context_manager.n_clusters_ge(MIN_CLUSTER_SIZE))
 
 
 # ---------------------------------------------------------------------------
@@ -693,6 +723,17 @@ def run_prequential(clf: StreamClassifier, X_stream, y_stream, window_size: int,
         # --- TRAIN: reveal the true labels and update with the batch ------
         clf.update(X_batch, y_batch)
 
+        # --- Per-batch timing printout (every batch, independent of LOG_EVERY) ---
+        # "evaluation" here is this batch's own metrics (cheap, O(batch_size)),
+        # not the throttled cumulative/windowed recompute below.
+        t_eval0 = time.perf_counter()
+        compute_metrics(y_batch, y_hat, labels=labels)
+        eval_s = time.perf_counter() - t_eval0
+        print(f"  [timing] batch {b:>5}: clustering={clf.last_update_s:8.4f}s | "
+              f"context={clf.last_context_s:8.4f}s | "
+              f"predict={clf.last_predict_s:8.4f}s | "
+              f"eval={eval_s:8.4f}s")
+
         # Only compute metrics / cluster diagnostics and emit output every
         # LOG_EVERY batches (plus the final batch). On long streams this skips
         # the O(n) cumulative recompute and the purity scan on most batches.
@@ -824,10 +865,12 @@ def main():
               f"SYNTH_N_SAMPLES={SYNTH_N_SAMPLES} | "
               f"drift_position={SYNTH_DRIFT_POSITION} | "
               f"drift_speed={SYNTH_DRIFT_SPEED} | seed={SYNTH_SEED} | "
-              f"N_TRAIN={N_TRAIN} | BATCH_SIZE={BATCH_SIZE} | USE_ACSC={USE_ACSC}")
+              f"N_TRAIN={N_TRAIN} | BATCH_SIZE={BATCH_SIZE} | "
+              f"CONTEXT_STRATEGY={CONTEXT_STRATEGY}")
     else:
         print(f"[run] DATA_SOURCE=csv | CSV_PATH={CSV_PATH} | "
-              f"N_TRAIN={N_TRAIN} | BATCH_SIZE={BATCH_SIZE} | USE_ACSC={USE_ACSC}")
+              f"N_TRAIN={N_TRAIN} | BATCH_SIZE={BATCH_SIZE} | "
+              f"CONTEXT_STRATEGY={CONTEXT_STRATEGY}")
 
     # Load training + stream data from the configured source (csv or synthetic).
     X_train, y_train, X_stream, y_stream = load_data(DATA_SOURCE)
@@ -844,22 +887,13 @@ def main():
     # Full set of known classes — keeps macro metrics consistent across windows.
     labels = np.unique(np.concatenate([y_train, y_stream]))
 
-    # Build the ACSC cluster structure (or None for the random baseline).
-    cluster_structure = None
-    if USE_ACSC:
-        from ACSC import ClusterStructure
-        cluster_structure = ClusterStructure(
-            eps=ACSC_EPS, n_meetings=ACSC_N_MEETINGS, max_age=ACSC_MAX_AGE,
-            random_state=RANDOM_STATE)
-        print(f"[info] ACSC context selection ON "
-              f"(eps={ACSC_EPS}, n_meetings={ACSC_N_MEETINGS}, "
-              f"max_age={ACSC_MAX_AGE}).")
-    else:
-        print(f"[info] ACSC OFF — baseline context mode: {BASELINE_MODE}.")
+    # Build the configured context-selection strategy (fails loudly on an
+    # unknown/unset CONTEXT_STRATEGY -- see make_context_manager).
+    context_manager = make_context_manager(CONTEXT_STRATEGY)
+    print(f"[info] Context strategy: {CONTEXT_STRATEGY}")
 
     clf = StreamClassifier(n_context=N_CONTEXT, random_state=RANDOM_STATE,
-                           cluster_structure=cluster_structure,
-                           baseline_mode=BASELINE_MODE)
+                           context_manager=context_manager)
 
     clf.train(X_train, y_train)
     clf.print_cluster_purity()

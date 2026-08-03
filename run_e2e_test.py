@@ -12,7 +12,7 @@ sc.N_TRAIN = 100
 sc.N_CONTEXT = 200
 sc.BATCH_SIZE = 100
 sc.MAX_STREAM = 300          # 3 batches -> a handful of TabPFN fits
-sc.USE_ACSC = True
+sc.CONTEXT_STRATEGY = 'ACSC'
 sc.PLOT_PATH = "stream_metrics_e2e.png"
 
 sc.main()

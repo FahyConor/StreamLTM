@@ -57,6 +57,7 @@ import numpy as np
 
 from MicroCluster import MicroCluster
 from Cluster import Cluster
+from context_manager import ContextManager
 from context_selection import build_context
 
 
@@ -141,7 +142,7 @@ class _ClusterView:
 # ---------------------------------------------------------------------------
 # The cluster structure
 # ---------------------------------------------------------------------------
-class ClusterStructure:
+class ClusterStructure(ContextManager):
     """Density-based cluster structure for adaptive context selection."""
 
     def __init__(self, eps=0.8, n_meetings=16, max_age=50, random_state=None):
@@ -311,8 +312,11 @@ class ClusterStructure:
         Returns
         -------
         (X_context, y_context) : (np.ndarray, np.ndarray)
-            Ready for ``tabpfn.fit``. Empty arrays if there are no clusters yet
-            (the caller then falls back to its own strategy).
+            Ready for ``tabpfn.fit``. On a genuine cold start (no clusters
+            meaningful yet) this falls back to the most recent ``n`` points
+            from ``X_all``/``y_all`` rather than returning empty arrays — each
+            strategy is self-contained and must always return a usable
+            context when data exists, never delegate to another strategy.
         """
         X_all = np.asarray(X_all, dtype=float)
         y_all = np.asarray(y_all)
@@ -322,7 +326,16 @@ class ClusterStructure:
         # MIN_CLUSTER_SIZE filter, so we pass them all.
         views = [_ClusterView(cluster.getMembers(), X_all, y_all, self._rng)
                  for cluster in self.clusters]
-        return build_context(views, n)
+        X_ctx, y_ctx = build_context(views, n)
+
+        # Cold start / nothing meaningful clustered yet -- recency fallback so
+        # TabPFN always gets a usable context instead of an empty one.
+        if len(y_ctx) == 0 and len(y_all) > 0:
+            size = min(n, len(y_all))
+            idx = np.arange(len(y_all) - size, len(y_all))
+            return X_all[idx], y_all[idx]
+
+        return X_ctx, y_ctx
 
     # -- introspection (handy for tests / debugging) -----------------------
     def n_clusters(self):

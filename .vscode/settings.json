@@ -1,7 +1,9 @@
 {
-  "python.defaultInterpreterPath": "E:\\DataStream\\TabPFN_experiment\\.venv\\Scripts\\python.exe",
+  "python.defaultInterpreterPath": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
   "python.terminal.activateEnvironment": true,
   "terminal.integrated.env.windows": {
     "TABPFN_TOKEN": "${env:TABPFN_TOKEN}"
-  }
+  },
+  "python-envs.defaultEnvManager": "ms-python.python:venv",
+  "python-envs.defaultPackageManager": "ms-python.python:pip"
 }

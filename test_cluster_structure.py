@@ -140,7 +140,7 @@ def test_empty_structure_returns_empty():
     X_ctx, y_ctx = cs.select_context(np.array([[1.0, 2.0]]), n=5,
                                      X_all=X_all, y_all=y_all)
     assert X_ctx.shape[0] == 0 and y_ctx.shape[0] == 0
-    print("[ok] empty structure returns empty arrays (caller falls back)")
+    print("[ok] empty structure with no data at all returns empty arrays")
 
 
 def test_cluster_purity_on_separated_blobs():
